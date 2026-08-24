@@ -115,14 +115,92 @@ func streamPlainText(c *gin.Context, dataCh <-chan string, wait func() error, in
 	})
 }
 
-// Buffers the whole stream, then emits one tool-call chunk (or a content chunk
-// on parse failure).
+// Tool-call start markers watched for while streaming. JSON tool calls have
+// no wrapper tag, so a leading `{"name"` (whitespace allowed after the brace)
+// stands in for them.
+var toolCallMarkers = []string{"<tool_call>", "<|tool_call>call:"}
+
+// jsonToolCallStart reports whether s, which begins with '{', is (or could
+// still become, given more bytes) the start of a `{"name"...}` tool call.
+func jsonToolCallStart(s string) (confirmed, possible bool) {
+	const key = `"name"`
+	i := 1
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	rest := s[i:]
+	if len(rest) >= len(key) {
+		ok := strings.HasPrefix(rest, key)
+		return ok, ok
+	}
+	return false, strings.HasPrefix(key, rest)
+}
+
+// matchToolCallStart classifies s, whose first byte is '<' or '{', as a
+// confirmed tool-call start, a possible one awaiting more bytes, or neither.
+func matchToolCallStart(s string) (confirmed, possible bool) {
+	for _, m := range toolCallMarkers {
+		if strings.HasPrefix(s, m) {
+			return true, true
+		}
+		if len(s) < len(m) && strings.HasPrefix(m, s) {
+			possible = true
+		}
+	}
+	if s[0] == '{' {
+		c, p := jsonToolCallStart(s)
+		confirmed = confirmed || c
+		possible = possible || p
+	}
+	return confirmed, possible
+}
+
+// Streams text deltas live until a tool-call start is detected, then buffers
+// the remainder and emits it as a single tool-call chunk. Buffering the whole
+// generation (the previous behaviour) froze the stream for plain-text replies
+// whenever tools were attached; now only the tool call itself is withheld.
+// The full generation is still parsed once the stream ends, so a parse
+// failure degrades to the old emit-everything-as-content flow.
 func streamToolCall(c *gin.Context, dataCh <-chan string, wait func() error, includeUsage bool, profile *geniex_sdk.ProfileData) {
-	buffer := strings.Builder{}
+	buffer := strings.Builder{} // full generation, parsed at end of stream
+	flushed := 0                // bytes of buffer already emitted as content
+	toolMode := false           // confirmed tool-call start seen; stop emitting
+
+	// flushSafe emits every unflushed byte that can no longer belong to a
+	// tool-call start, holding back candidate marker prefixes until they
+	// either confirm (toolMode) or diverge (ordinary content).
+	flushSafe := func() {
+		s := buffer.String()
+		for !toolMode && flushed < len(s) {
+			i := flushed
+			for i < len(s) && s[i] != '<' && s[i] != '{' {
+				i++
+			}
+			if i > flushed {
+				c.SSEvent("", contentChunk(s[flushed:i]))
+				flushed = i
+			}
+			if i == len(s) {
+				return
+			}
+			confirmed, possible := matchToolCallStart(s[i:])
+			if confirmed {
+				toolMode = true
+				return
+			}
+			if possible {
+				return // candidate prefix; wait for more bytes
+			}
+			c.SSEvent("", contentChunk(s[i:i+1]))
+			flushed = i + 1
+		}
+	}
+
 	c.Stream(func(w io.Writer) bool {
 		r, ok := <-dataCh
 		if ok {
 			buffer.WriteString(r)
+			flushSafe()
 			return true
 		}
 		// A context window exhausted mid-stream is a normal truncated completion:
@@ -134,11 +212,14 @@ func streamToolCall(c *gin.Context, dataCh <-chan string, wait func() error, inc
 			return false
 		}
 		finishReason := "tool_calls"
-		toolCall, err := utils.ParseToolCalls(buffer.String())
+		full := buffer.String()
+		toolCall, err := utils.ParseToolCalls(full)
 		if err != nil {
 			slog.Warn("Tool call parse error, fallback to text", "error", err)
 			finishReason = mapFinishReason(profile.StopReason)
-			c.SSEvent("", contentChunk(buffer.String()))
+			if flushed < len(full) {
+				c.SSEvent("", contentChunk(full[flushed:]))
+			}
 		} else {
 			c.SSEvent("", toolCallChunk(toolCall))
 		}
